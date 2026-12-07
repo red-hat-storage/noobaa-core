@@ -7,7 +7,6 @@ const { EventEmitter } = require('events');
 
 const dbg = require('./debug_module')(__filename);
 const config = require('../../config');
-const mongo_client = require('./mongo_client');
 const postgres_client = require('./postgres_client');
 
 /**
@@ -28,6 +27,7 @@ class NoneDBClient extends EventEmitter {
     get_db_name() { return 'none'; }
     is_connected() { return false; }
     define_collection(params) { return this.noop_obj(); }
+    define_native_table(params) { return this.noop_obj(); }
     define_sequence(params) { return this.noop_obj(); }
     collection(name) { return this.noop_obj(); }
     validate(name, doc, warn) { return this.noop(); }
@@ -47,6 +47,7 @@ class NoneDBClient extends EventEmitter {
     check_entity_not_deleted(doc, entity) { return doc; }
     check_update_one(res, entity) { return this.noop(); }
     make_object_diff(current, prev) { return this.noop(); }
+    async executeSQL() { return { rows: [], rowCount: 0 }; }
     define_gridfs(params) {
         return {
             gridfs() { return this.noop(); }
@@ -63,8 +64,6 @@ function instance() {
     switch (config.DB_TYPE) {
         case 'postgres':
             return postgres_client.instance();
-        case 'mongodb':
-            return mongo_client.instance();
         case 'none':
             return none_db_client;
         default: {

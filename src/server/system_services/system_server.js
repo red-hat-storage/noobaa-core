@@ -5,7 +5,6 @@ require('../../util/dotenv').load();
 
 const _ = require('lodash');
 const net = require('net');
-const ip_module = require('ip');
 const moment = require('moment');
 const util = require('util');
 
@@ -18,16 +17,18 @@ const cutil = require('../utils/clustering_utils');
 const config = require('../../../config');
 const { BucketStatsStore } = require('../analytic_services/bucket_stats_store');
 const { EndpointStatsStore } = require('../analytic_services/endpoint_stats_store');
+const net_utils = require('../../util/net_utils');
 const os_utils = require('../../util/os_utils');
-const { RpcError } = require('../../rpc');
+const kube_utils = require('../../util/kube_utils');
+const { RpcError, RPC_BUFFERS } = require('../../rpc');
 const nb_native = require('../../util/nb_native');
+const SensitiveString = require('../../util/sensitive_string');
 const Dispatcher = require('../notifications/dispatcher');
 const size_utils = require('../../util/size_utils');
 const server_rpc = require('../server_rpc');
 const pool_server = require('./pool_server');
 const tier_server = require('./tier_server');
 const auth_server = require('../common_services/auth_server');
-const node_server = require('../node_services/node_server');
 const nodes_client = require('../node_services/nodes_client');
 const system_store = require('../system_services/system_store').get_instance();
 const system_utils = require('../utils/system_utils');
@@ -42,6 +43,7 @@ const url_utils = require('../../util/url_utils');
 const ssl_utils = require('../../util/ssl_utils');
 const yaml_utils = require('../../util/yaml_utils');
 const js_utils = require('../../util/js_utils');
+const account_util = require('../../util/account_util');
 const { KubeStore } = require('../kube-store.js');
 
 const SYSLOG_INFO_LEVEL = 5;
@@ -64,16 +66,20 @@ const SYS_NODES_INFO_DEFAULTS = Object.freeze({
 
 // called on rpc server init
 let _is_initialized = false;
+
 async function _init() {
     const DEFAULT_DELAY = 5000;
-    let update_done = false;
+    let setup_done = false;
 
-    while (!update_done) {
+    for (;;) {
         try {
             await P.delay_unblocking(DEFAULT_DELAY);
-            if (system_store.is_finished_initial_load && system_store.data.systems.length) {
-                const [system] = system_store.data.systems;
+            if (!system_store.is_finished_initial_load || !system_store.data.systems.length) {
+                continue;
+            }
+            const [system] = system_store.data.systems;
 
+            if (!setup_done) {
                 // Register a routing resolver to provide routing tables for incoming
                 // rpc connections.
                 server_rpc.rpc.register_routing_authority(_resolve_routing);
@@ -81,14 +87,25 @@ async function _init() {
                 await _initialize_debug_level();
                 await _configure_system_address(system._id, system.owner.id);
 
-                update_done = true;
+                setup_done = true;
+                _is_initialized = true;
             }
+
+            // Recover a system that a previous create_system left stuck in
+            // INITIALIZING (ie. it committed the system and accounts but the core
+            // process died before marking it READY)
+            if (system.state && system.state.mode === 'INITIALIZING') {
+                if (Date.now() - (system.state.last_update || 0) <= config.CREATE_SYSTEM_INITIALIZING_GRACE_MS) {
+                    continue; // not stuck long enough yet - re-check next tick
+                }
+                await _recover_stuck_initializing_system(system._id);
+            }
+            return;
 
         } catch (err) {
             dbg.error('system_server _init', 'UNCAUGHT ERROR', err, err.stack);
         }
     }
-    _is_initialized = true;
 }
 
 function is_initialized() {
@@ -155,9 +172,6 @@ function new_system_defaults(name, owner_account_id) {
             udp_port: true,
         },
         debug_level: 0,
-        mongo_upgrade: {
-            blocks_to_buckets: true
-        },
         last_stats_report: 0,
         freemium_cap: {
             phone_home_upgraded: false,
@@ -188,14 +202,10 @@ function new_system_changes(req, name, owner_account_id) {
     system.master_key_id = m_key._id;
 
     let default_pool;
-    if (config.DEFAULT_POOL_TYPE === 'INTERNAL') {
-        const pool_name = `${config.INTERNAL_STORAGE_POOL_NAME}-${system._id}`;
-        const mongo_pool = pool_server.new_pool_defaults(pool_name, system._id, 'INTERNAL', 'BLOCK_STORE_MONGO', owner_account_id);
-        mongo_pool.mongo_pool_info = {};
-        default_pool = mongo_pool;
-    } else if (config.DEFAULT_POOL_TYPE === 'HOSTS') {
+    if (config.DEFAULT_POOL_TYPE === 'HOSTS') {
         const pool_name = config.DEFAULT_POOL_NAME;
         const fs_pool = pool_server.new_pool_defaults(pool_name, system._id, 'HOSTS', 'BLOCK_STORE_FS', owner_account_id);
+        fs_pool.is_default_pool = true;
         fs_pool.hosts_pool_info = { is_managed: false, host_count: 0 };
         default_pool = fs_pool;
     } else {
@@ -303,6 +313,16 @@ function get_system_status(req) {
     };
 }
 
+async function get_system_store() {
+    try {
+        return {
+            [RPC_BUFFERS]: {data: Buffer.from(JSON.stringify(await system_store.recent_db_data()))},
+        };
+    } catch (e) {
+        dbg.error("Failed getting system store", e);
+    }
+}
+
 
 async function _update_system_state(system_id, mode) {
     const update = {
@@ -320,6 +340,36 @@ async function _update_system_state(system_id, mode) {
             systems: [update]
         }
     });
+}
+
+/**
+ * Finish a create_system that was interrupted after committing the system and its
+ * accounts but before reaching the final READY mark (e.g. the core pod was
+ * restarted mid-create_system). Without this the system stays INITIALIZING
+ * forever and the operator can never read it. If the essential records the
+ * operator depends on are missing, the system is too incomplete to salvage, so
+ * we mark it COULD_NOT_INITIALIZE to surface a clear error instead of a broken READY.
+ * @param {*} system_id 
+ * @returns 
+ */
+async function _recover_stuck_initializing_system(system_id) {
+    const support_account = _.find(system_store.data.accounts, account => account.is_support);
+    const operator_account = system_store.get_account_by_email(
+        new SensitiveString(config.OPERATOR_ACCOUNT_EMAIL));
+    const system = system_store.data.get_by_id(system_id);
+    const owner = system && system.owner;
+
+    if (!support_account || !owner || !operator_account) {
+        dbg.error('_recover_stuck_initializing_system: system', system_id,
+            'is missing essential records (support/owner/operator account), marking COULD_NOT_INITIALIZE');
+        await _update_system_state(system_id, 'COULD_NOT_INITIALIZE');
+        return;
+    }
+
+    dbg.warn('_recover_stuck_initializing_system: completing interrupted create_system for', system_id);
+    await _ensure_internal_structure(system_id);
+    await _update_system_state(system_id, 'READY');
+    dbg.log0('_recover_stuck_initializing_system: system', system_id, 'is now READY');
 }
 /**
  *
@@ -421,6 +471,20 @@ async function _get_cluster_info() {
     return cluster_info;
 }
 
+/**
+ * Creates the owner account of a new system.
+ * This calls account_util directly and not the account.create_account RPC on purpose.
+ * The new_system_parameters are not part of the public RPC API, so that no external caller
+ * can use them to create an admin account with a caller supplied account and system ids.
+ * @param {*} name
+ * @param {*} email
+ * @param {*} password
+ * @param {boolean} must_change_password
+ * @param {*} account_id
+ * @param {*} system_id
+ * @param {*} default_resource
+ * @returns {Promise<{auth_token: string}>}
+ */
 async function _create_owner_account(
     name,
     email,
@@ -431,25 +495,35 @@ async function _create_owner_account(
     default_resource
 ) {
     dbg.log0(`create_system: creating account for ${name}, ${email}`);
-    const { token: auth_token } = await server_rpc.client.account.create_account({
-        name,
-        email,
-        password,
-        has_login: true,
-        s3_access: true,
-        must_change_password,
-        new_system_parameters: {
-            account_id: account_id.toString(),
-            new_system_id: system_id.toString(),
-            default_resource: default_resource.toString(),
+    // Build the req by hand, as the RPC layer would. create_system takes name as a plain string
+    // while the account API expects a SensitiveString.
+    const req = {
+        rpc_params: {
+            name: new SensitiveString(name),
+            email,
+            password,
+            has_login: true,
+            s3_access: true,
+            must_change_password,
+            // INTERNAL ONLY, not part of the account_api schema.
+            // The system and its default pool are already written to the DB, but the owner account
+            // does not exist yet. These pre generated ids tell account_util to link the new account
+            // to that system, and to skip the existing system lookups.
+            new_system_parameters: {
+                account_id: account_id.toString(),
+                new_system_id: system_id.toString(),
+                default_resource: default_resource.toString(),
+            },
         },
-    });
+    };
+    account_util.validate_create_account_params(req);
+    const { token: auth_token } = await account_util.create_account(req);
     return { auth_token };
 }
 
 async function _configure_system_address(system_id, account_id) {
     const system_address = (process.env.CONTAINER_PLATFORM === 'KUBERNETES') ?
-        await os_utils.discover_k8s_services() : [];
+        await kube_utils.discover_k8s_services() : [];
 
     // This works because the lists are always sorted, see discover_k8s_services().
     const { system_address: curr_address } = system_store.data.systems[0] || {};
@@ -491,7 +565,6 @@ async function read_system(req) {
         nodes_aggregate_pool_with_cloud_no_mongo,
         hosts_aggregate_pool,
         accounts,
-        funcs,
         buckets_stats,
         endpoint_groups
     } = await P.map_props({
@@ -517,15 +590,6 @@ async function read_system(req) {
 
         refresh_system_alloc_unused: node_allocator.refresh_system_alloc(system),
 
-        funcs: P.resolve()
-            // using default domain - will serve the list_funcs from web_server so if
-            // endpoint is down it will not fail the read_system
-            .then(() => server_rpc.client.func.list_funcs({}, {
-                auth_token: req.auth_token,
-                domain: 'default'
-            }))
-            .then(res => res.functions),
-
         buckets_stats: BucketStatsStore.instance().get_all_buckets_stats({ system: system._id }),
         endpoint_groups: _get_endpoint_groups()
 
@@ -545,7 +609,7 @@ async function read_system(req) {
             (bucket.storage_stats && bucket.storage_stats.objects_count) || 0
         );
     });
-    const ip_address = ip_module.address();
+    const ip_address = net_utils.get_local_address();
     const n2n_config = system.n2n_config;
     const debug_time = system.debug_mode ?
         Math.max(0, config.DEBUG_MODE_PERIOD - (Date.now() - system.debug_mode)) :
@@ -605,12 +669,10 @@ async function read_system(req) {
             bucket => {
                 const tiering_pools_status = node_allocator.get_tiering_status(bucket.tiering);
                 Object.assign(tiering_status_by_tier, tiering_pools_status);
-                const func_configs = funcs.map(func => func.config);
                 const b = bucket_server.get_bucket_info({
                     bucket,
                     nodes_aggregate_pool: nodes_aggregate_pool_with_cloud_and_mongo,
                     hosts_aggregate_pool,
-                    func_configs,
                     bucket_stats: stats_by_bucket[bucket.name],
                 });
 
@@ -619,14 +681,13 @@ async function read_system(req) {
         namespace_resources: _.map(system.namespace_resources_by_name,
             ns => pool_server.get_namespace_resource_info(ns)),
         pools: _.filter(system.pools_by_name,
-                pool => (!_.get(pool, 'cloud_pool_info.pending_delete') && !_.get(pool, 'mongo_pool_info.pending_delete')))
+                pool => (!_.get(pool, 'cloud_pool_info.pending_delete')))
             .map(pool => pool_server.get_pool_info(pool, nodes_aggregate_pool_with_cloud_and_mongo, hosts_aggregate_pool)),
         tiers: _.map(system.tiers_by_name,
             tier => tier_server.get_tier_info(tier,
                 nodes_aggregate_pool_with_cloud_and_mongo,
                 tiering_status_by_tier[String(tier._id)])),
         accounts: accounts,
-        functions: funcs,
         storage: size_utils.to_bigint_storage(_.defaults({
             used: objects_sys.size,
         }, nodes_aggregate_pool_with_cloud_no_mongo.storage, SYS_STORAGE_DEFAULTS)),
@@ -707,17 +768,6 @@ function set_maintenance_mode(req) {
             });
         });
 }
-
-function set_webserver_master_state(req) {
-    if (req.rpc_params.is_master) {
-        //Going Master //TODO:: add this one we get back to HA
-        node_server.start_monitor();
-    } else {
-        //Stepping Down
-        node_server.stop_monitor();
-    }
-}
-
 
 /**
  *
@@ -880,21 +930,6 @@ async function _ensure_internal_structure(system_id) {
 
     const support_account = _.find(system_store.data.accounts, account => account.is_support);
     if (!support_account) throw new Error('SUPPORT ACCOUNT DOES NOT EXIST');
-    // Skip creation of agent on PostgreSQL
-    if (config.DB_TYPE !== 'mongodb') return;
-    try {
-        server_rpc.client.hosted_agents.create_pool_agent({
-            pool_name: `${config.INTERNAL_STORAGE_POOL_NAME}-${system_id}`
-        }, {
-            auth_token: auth_server.make_auth_token({
-                system_id,
-                role: 'admin',
-                account_id: support_account._id
-            })
-        });
-    } catch (err) {
-        throw new Error('MONGO POOL CREATION FAILURE:' + err);
-    }
 }
 
 async function get_join_cluster_yaml(req) {
@@ -1584,6 +1619,7 @@ async function upgrade_master_keys() {
 // EXPORTS
 exports._init = _init;
 exports.is_initialized = is_initialized;
+exports._recover_stuck_initializing_system = _recover_stuck_initializing_system;
 exports.new_system_defaults = new_system_defaults;
 exports.new_system_changes = new_system_changes;
 
@@ -1604,7 +1640,6 @@ exports.log_client_console = log_client_console;
 
 exports.update_n2n_config = update_n2n_config;
 exports.set_maintenance_mode = set_maintenance_mode;
-exports.set_webserver_master_state = set_webserver_master_state;
 exports.get_join_cluster_yaml = get_join_cluster_yaml;
 exports.update_endpoint_group = update_endpoint_group;
 exports.get_endpoints_history = get_endpoints_history;
@@ -1613,3 +1648,5 @@ exports.rotate_master_key = rotate_master_key;
 exports.disable_master_key = disable_master_key;
 exports.enable_master_key = enable_master_key;
 exports.upgrade_master_keys = upgrade_master_keys;
+
+exports.get_system_store = get_system_store;
